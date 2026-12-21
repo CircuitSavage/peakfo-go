@@ -1,8 +1,8 @@
 // Package peak is a Go client for the Peak CAPTCHA-solving API
 // (Cloudflare Turnstile + Cloudflare 5-second challenge).
 //
-// Verified against https://api.peak.fo (2026-10-03): request/response shapes,
-// required fields, and error formats were checked live, not assumed from docs.
+// Request shapes were checked against https://api.peak.fo on 2026-10-03.
+// Error replies (codes, statuses, task ids) were checked again on 2026-12-21.
 package peak
 
 import (
@@ -19,10 +19,19 @@ import (
 // DefaultBaseURL is the Peak API base.
 const DefaultBaseURL = "https://api.peak.fo"
 
-// Sentinel errors for the common HTTP-level failures.
+// Sentinel errors. Test for them with errors.Is.
 var (
 	ErrUnauthorized        = errors.New("peak: unauthorized (check API key)")
 	ErrInsufficientBalance = errors.New("peak: insufficient balance")
+	// ErrTimeout: Peak ran out of time on the solve (error_code "timeout").
+	// The call is not billed and can be retried.
+	ErrTimeout = errors.New("peak: solve timed out")
+	// ErrTaskDisabled: the task type is switched off on Peak's side
+	// (error_code "task_disabled").
+	ErrTaskDisabled = errors.New("peak: task type disabled")
+	// ErrInvalidRequest: the API rejected the request itself (error_code
+	// "missing_fields" or "invalid_task_type"). A retry fails the same way.
+	ErrInvalidRequest = errors.New("peak: invalid request")
 )
 
 // Client talks to the Peak API.
@@ -32,9 +41,9 @@ type Client struct {
 	HTTP    *http.Client
 }
 
-// New returns a client with a 60s timeout. Solves usually return in
-// ~1-1.5s, but a managed challenge can take longer, so the default is
-// generous.
+// New returns a client with a 60s timeout. Peak gives up on a solve after
+// about 40s and answers with the "timeout" code, so 60s leaves room for
+// that reply to arrive.
 func New(apiKey string) *Client {
 	return &Client{
 		APIKey:  apiKey,
@@ -44,20 +53,42 @@ func New(apiKey string) *Client {
 }
 
 type apiResponse struct {
-	Success bool            `json:"success"`
-	Data    json.RawMessage `json:"data"`
-	Error   string          `json:"error"`
-	Cost    float64         `json:"cost"`
+	Success   bool            `json:"success"`
+	Data      json.RawMessage `json:"data"`
+	Error     string          `json:"error"`
+	ErrorCode string          `json:"error_code"`
+	TaskID    string          `json:"task_id"`
+	Cost      float64         `json:"cost"`
 }
 
-// APIError wraps a success:false response body that isn't one of the
-// sentinel HTTP-status errors above (e.g. a flagged challenge or a
-// malformed request).
+// APIError is a success:false reply from the API. Code, Status and TaskID
+// come straight from the reply; Code and TaskID are empty when the API sent
+// none. Quote TaskID when you write to support.
 type APIError struct {
 	Message string
+	Code    string
+	Status  int
+	TaskID  string
 }
 
 func (e *APIError) Error() string { return "peak: " + e.Message }
+
+// Is lets errors.Is match an APIError against the sentinel errors.
+func (e *APIError) Is(target error) bool {
+	switch target {
+	case ErrUnauthorized:
+		return e.Status == http.StatusUnauthorized || e.Code == "invalid_api_key"
+	case ErrInsufficientBalance:
+		return e.Status == http.StatusPaymentRequired
+	case ErrTimeout:
+		return e.Code == "timeout"
+	case ErrTaskDisabled:
+		return e.Code == "task_disabled"
+	case ErrInvalidRequest:
+		return e.Code == "missing_fields" || e.Code == "invalid_task_type"
+	}
+	return false
+}
 
 func (c *Client) do(req *http.Request) (json.RawMessage, error) {
 	req.Header.Set("X-API-Key", c.APIKey)
@@ -66,22 +97,23 @@ func (c *Client) do(req *http.Request) (json.RawMessage, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusUnauthorized:
-		return nil, ErrUnauthorized
-	case http.StatusPaymentRequired:
-		return nil, ErrInsufficientBalance
-	}
 	var r apiResponse
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
-		return nil, err
+		// No JSON body to read a message from: fall back to the status.
+		switch resp.StatusCode {
+		case http.StatusUnauthorized:
+			return nil, ErrUnauthorized
+		case http.StatusPaymentRequired:
+			return nil, ErrInsufficientBalance
+		}
+		return nil, fmt.Errorf("peak: unreadable reply (HTTP %d): %w", resp.StatusCode, err)
 	}
 	if !r.Success {
 		msg := r.Error
 		if msg == "" {
 			msg = fmt.Sprintf("request failed (%d)", resp.StatusCode)
 		}
-		return nil, &APIError{Message: msg}
+		return nil, &APIError{Message: msg, Code: r.ErrorCode, Status: resp.StatusCode, TaskID: r.TaskID}
 	}
 	return r.Data, nil
 }
@@ -97,10 +129,9 @@ func (c *Client) solve(ctx context.Context, payload map[string]string) (json.Raw
 }
 
 // normalizeURL appends a trailing slash if the target page URL is missing
-// one. The API rejects bare-path/query URLs outright and requires a
-// trailing slash on the path (per https://peak.fo/docs/turnstile) — this
-// is a common first-call mistake, so the client fixes it rather than
-// forwarding a guaranteed-to-fail request.
+// one. The API needed the slash when v1.0.0 shipped. On 2026-12-21 it
+// accepted Turnstile URLs with or without one, so this is kept only so
+// that v1.0.0 callers send the same request as before.
 func normalizeURL(url string) string {
 	if strings.ContainsAny(url, "?#") {
 		return url // don't rewrite query/fragment URLs; pass through as given.
@@ -113,9 +144,9 @@ func normalizeURL(url string) string {
 
 // SolveTurnstile solves a Cloudflare Turnstile challenge through your own
 // proxy and returns the token for the cf-turnstile-response field. proxy
-// must be in http://user:pass@host:port format; the API rejects the
-// request without one — use SolveTurnstileProxyless to route through
-// Peak's own pool instead.
+// must be in http://user:pass@host:port format. The API rejects the
+// request without one (ErrInvalidRequest); use SolveTurnstileProxyless to
+// route through Peak's own pool instead.
 func (c *Client) SolveTurnstile(ctx context.Context, pageURL, sitekey, proxy string) (string, error) {
 	payload := map[string]string{
 		"task_type": "turnstiletask",
@@ -127,10 +158,8 @@ func (c *Client) SolveTurnstile(ctx context.Context, pageURL, sitekey, proxy str
 }
 
 // SolveTurnstileProxyless solves a Cloudflare Turnstile challenge without
-// supplying a proxy — Peak routes the request through its own pool. Priced
-// the same per-1,000 as SolveTurnstile; see https://peak.fo/#pricing (the
-// $1.20/1k figure on the docs page is stale as of 2026-10-03 — don't trust
-// it for billing math).
+// supplying a proxy: Peak routes the request through its own pool. It is
+// priced the same per 1,000 as SolveTurnstile; see https://peak.fo/#pricing.
 func (c *Client) SolveTurnstileProxyless(ctx context.Context, pageURL, sitekey string) (string, error) {
 	payload := map[string]string{
 		"task_type": "TurnstileTaskProxyLess",
