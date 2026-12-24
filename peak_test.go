@@ -30,7 +30,8 @@ func stub(t *testing.T, status int, body string) (*Client, *map[string]string) {
 	return c, &last
 }
 
-// Reply bodies and statuses below were copied from api.peak.fo on 2026-12-21.
+// Reply bodies and statuses below were copied from api.peak.fo on 2026-12-21;
+// the proxy_error and unknown replies on 2026-12-24.
 func TestErrorReplies(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -45,8 +46,10 @@ func TestErrorReplies(t *testing.T) {
 		{"bad task", 400, `{"success":false,"error":"Invalid task_type: nosuchtask. Must be 'turnstiletask', 'turnstiletaskproxyless', or 'cloudflare5stask'","error_code":"invalid_task_type"}`, ErrInvalidRequest, "invalid_task_type", ""},
 		{"disabled", 503, `{"success":false,"error":"AWS WAF solving is currently disabled","error_code":"task_disabled"}`, ErrTaskDisabled, "task_disabled", ""},
 		{"timeout", 200, `{"success":false,"error":"Request timed out - try again or use a faster proxy","error_code":"timeout","task_id":"03ecced5-fc7d-484b-ba9f-1cab2a2dd682"}`, ErrTimeout, "timeout", "03ecced5-fc7d-484b-ba9f-1cab2a2dd682"},
+		{"proxy", 200, `{"success":false,"error":"Proxy connection failed - verify proxy format (http://user:pass@ip:port) and availability","error_code":"proxy_error","task_id":"57ae8ca3-cfb1-406d-b8c7-b651c2aa22b8"}`, ErrProxy, "proxy_error", "57ae8ca3-cfb1-406d-b8c7-b651c2aa22b8"},
+		{"unknown", 200, `{"success":false,"error":"Solve failed - please try again","error_code":"unknown","task_id":"c1a6e6a6-a8c0-4db3-b3a3-054693ddb2cb"}`, nil, "unknown", "c1a6e6a6-a8c0-4db3-b3a3-054693ddb2cb"},
 	}
-	all := []error{ErrUnauthorized, ErrInsufficientBalance, ErrTimeout, ErrTaskDisabled, ErrInvalidRequest}
+	all := []error{ErrUnauthorized, ErrInsufficientBalance, ErrTimeout, ErrProxy, ErrTaskDisabled, ErrInvalidRequest}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := stub(t, tc.status, tc.body)
@@ -182,4 +185,10 @@ func TestErrorsLive(t *testing.T) {
 	if _, err = c.SolveCloudflare5s(ctx, "https://example.com/", ""); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("5s with no proxy: got %v", err)
 	}
+	// a proxy host that does not resolve; the API answered proxy_error in 0.1s on 2026-12-24
+	_, err = c.SolveTurnstile(ctx, "https://example.com/", "0x4AAAAAAAxxxxxxxx", "http://user:pass@no-such-host.invalid:8080")
+	if !errors.Is(err, ErrProxy) || !errors.As(err, &apiErr) || apiErr.TaskID == "" {
+		t.Fatalf("unresolvable proxy: got %v", err)
+	}
+	t.Logf("bad proxy: %v (code %s, HTTP %d, task %s)", err, apiErr.Code, apiErr.Status, apiErr.TaskID)
 }

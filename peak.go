@@ -2,7 +2,8 @@
 // (Cloudflare Turnstile + Cloudflare 5-second challenge).
 //
 // Request shapes were checked against https://api.peak.fo on 2026-10-03.
-// Error replies (codes, statuses, task ids) were checked again on 2026-12-21.
+// Error replies (codes, statuses, task ids) were checked again on 2026-12-21,
+// and the proxy_error reply on 2026-12-24.
 package peak
 
 import (
@@ -26,6 +27,9 @@ var (
 	// ErrTimeout: Peak ran out of time on the solve (error_code "timeout").
 	// The call is not billed and can be retried.
 	ErrTimeout = errors.New("peak: solve timed out")
+	// ErrProxy: Peak could not connect through the proxy you passed
+	// (error_code "proxy_error"). Retry with a different proxy.
+	ErrProxy = errors.New("peak: proxy connection failed")
 	// ErrTaskDisabled: the task type is switched off on Peak's side
 	// (error_code "task_disabled").
 	ErrTaskDisabled = errors.New("peak: task type disabled")
@@ -42,8 +46,8 @@ type Client struct {
 }
 
 // New returns a client with a 60s timeout. Peak gives up on a solve after
-// about 40s and answers with the "timeout" code, so 60s leaves room for
-// that reply to arrive.
+// about 40s (about 50s through your own proxy) and answers with the
+// "timeout" code, so 60s leaves room for that reply to arrive.
 func New(apiKey string) *Client {
 	return &Client{
 		APIKey:  apiKey,
@@ -82,6 +86,8 @@ func (e *APIError) Is(target error) bool {
 		return e.Status == http.StatusPaymentRequired
 	case ErrTimeout:
 		return e.Code == "timeout"
+	case ErrProxy:
+		return e.Code == "proxy_error"
 	case ErrTaskDisabled:
 		return e.Code == "task_disabled"
 	case ErrInvalidRequest:

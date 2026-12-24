@@ -92,6 +92,8 @@ case err == nil:
 	// use token
 case errors.Is(err, peak.ErrTimeout):
 	// Peak ran out of time on the solve; not billed, retry
+case errors.Is(err, peak.ErrProxy):
+	// Peak could not connect through your proxy; pass a different one
 case errors.Is(err, peak.ErrInvalidRequest):
 	// a missing field or unknown task type; a retry fails the same way
 case errors.Is(err, peak.ErrUnauthorized):
@@ -115,21 +117,25 @@ default:
 | Field | Holds |
 | --- | --- |
 | `Message` | the API's error text |
-| `Code` | the API's `error_code`, such as `timeout`, `missing_fields`, `invalid_task_type`, `invalid_api_key` or `task_disabled`; empty if the reply had none |
+| `Code` | the API's `error_code`, such as `timeout`, `proxy_error`, `missing_fields`, `invalid_task_type`, `invalid_api_key`, `task_disabled` or `unknown`; empty if the reply had none |
 | `Status` | the HTTP status of the reply |
 | `TaskID` | the id Peak gave the failed solve, if any; include it when you write to support |
 
 You are charged only for solves that succeed. A failed or timed-out request costs nothing.
 
-`peak.New` sets a 60 second HTTP timeout. Peak gives up on a solve after about 40 seconds and answers with the `timeout` code, so keep your own timeout or context deadline above that.
+`peak.New` sets a 60 second HTTP timeout. Peak gives up on a solve after about 40 seconds, or about 50 through your own proxy, and answers with the `timeout` code, so keep your own timeout or context deadline above that.
 
 ## Troubleshooting
 
-These are replies the live API gave on 2026-12-21.
+These are replies the live API gave on 2026-12-21 and 2026-12-24.
 
 **`Missing required fields: sitekey, url, proxy` (`missing_fields`, HTTP 400).** `SolveTurnstile` was called with an empty proxy, or the sitekey or URL was empty. Use `SolveTurnstileProxyless` when you have no proxy.
 
-**`Request timed out - try again or use a faster proxy` (`timeout`).** Peak could not finish inside its own limit of about 40 seconds. The call is not billed. Retry it, and if you pass your own proxy, test that the proxy can reach the target.
+**`Request timed out - try again or use a faster proxy` (`timeout`).** Peak could not finish inside its own limit (about 40 seconds, or about 50 through your own proxy). The call is not billed. Retry it, and if you pass your own proxy, test that the proxy can reach the target.
+
+**`Proxy connection failed - verify proxy format (http://user:pass@ip:port) and availability` (`proxy_error`, HTTP 200).** Peak could not open a connection through the proxy you passed. The error matches `peak.ErrProxy`. In our tests the reply came in 0.1 seconds for a proxy host name that does not resolve. An address that drops every packet gave `proxy_error` after 4 to 22 seconds on two calls and a plain `timeout` after about 50 seconds on four others, so a run of timeouts on one proxy points the same way. Check the proxy with `curl -x` from your own machine, then retry with one that answers.
+
+**`Solve failed - please try again` (`unknown`, HTTP 200).** The API gave this within half a second for a proxy string that was no URL at all (`notaproxy`). It matches none of the sentinels; read `Code` from the `*peak.APIError`. If you see it on every call, check the proxy string first: it has to look like `http://user:pass@ip:port`.
 
 **`invalid API key` (`invalid_api_key`, HTTP 401).** The key is wrong or was deleted. Keys start with `pk_`.
 
@@ -148,6 +154,10 @@ Turnstile, with or without your own proxy, is $0.90 per 1,000 successful solves,
 The [Python client](https://github.com/CircuitSavage/peakfo-python) (`pip install peakfo`) covers the same API. If you drive a browser or a scraping framework from Python or Node, these wrappers read the sitekey, call Peak and put the token into the page: [Playwright](https://github.com/CircuitSavage/playwright-turnstile), [Patchright](https://github.com/CircuitSavage/patchright-turnstile), [Puppeteer](https://github.com/CircuitSavage/puppeteer-extra-plugin-turnstile), [Selenium](https://github.com/CircuitSavage/selenium-turnstile), [nodriver](https://github.com/CircuitSavage/nodriver-turnstile), [pydoll](https://github.com/CircuitSavage/pydoll-turnstile), [DrissionPage](https://github.com/CircuitSavage/drissionpage-turnstile), [Botasaurus](https://github.com/CircuitSavage/botasaurus-turnstile), [Camoufox](https://github.com/CircuitSavage/camoufox-turnstile), [Scrapling](https://github.com/CircuitSavage/scrapling-turnstile), [Crawlee](https://github.com/CircuitSavage/crawlee-turnstile), [Scrapy](https://github.com/CircuitSavage/scrapy-turnstile), [curl_cffi](https://github.com/CircuitSavage/turnstile-curl), [cloudscraper](https://github.com/CircuitSavage/cloudscraper-turnstile).
 
 ## Changelog
+
+**v1.2.0**
+- New sentinel error `ErrProxy` for the API's `proxy_error` code.
+- README: two more replies under Troubleshooting (`proxy_error` and `unknown`), and the 50-second limit measured on proxied solves.
 
 **v1.1.0**
 - `APIError` carries `Code`, `Status` and `TaskID` from the API reply.
